@@ -4,7 +4,7 @@
   "use strict";
 
   // ---------------------------------------------------------------- constantes
-  const VERSAO = "1.1";
+  const VERSAO = "1.2";
   const SCRIPT_URL_PADRAO = "";   // opcional: cole aqui a URL do app da web para já vir configurado
   const CHAVE_PADRAO = "";        // opcional: a mesma chave do Code.gs
   const TIPOS = ["Pintura residencial", "Pintura comercial", "Pintura de fachada", "Muros e áreas externas",
@@ -386,8 +386,8 @@
     sincronizar(atual, blob);
     const texto = `Olá, ${atual.cliente.nome.split(" ")[0]}! Segue o orçamento Nº ${pad(atual.numero)} da ${cfg.empresa}. Qualquer dúvida, estou à disposição.`;
     try {
-      if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: nome, text: texto }); toast("Orçamento enviado."); return; }
-    } catch (e) { if (e && e.name === "AbortError") return; }
+      if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: nome, text: texto }); toast("Orçamento enviado."); setTimeout(sincronizarPendentes, 800); return; }
+    } catch (e) { if (e && e.name === "AbortError") { setTimeout(sincronizarPendentes, 800); return; } }
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = nome; document.body.appendChild(a); a.click(); a.remove();
     toast("PDF baixado. Anexe no WhatsApp do cliente.", 4000);
   }
@@ -406,28 +406,46 @@
     const j = await r.json(); if (!j.ok) throw new Error(j.erro || "Erro na planilha"); return j;
   }
   function payload(o) { const t = totais(o); return Object.assign(clone(o), { totais: t, statusTexto: STATUS[o.status], materiaisTexto: MAT[o.materiais.situacao], validoAte: addDias(o.data, o.validadeDias), versaoApp: VERSAO }); }
+  // ---- PDF no Drive: todo orçamento salvo precisa ter o PDF da versão atual no Drive.
+  // Se o envio falhar (sem internet, app em segundo plano ao abrir o WhatsApp etc.), o PDF é gerado de novo e reenviado depois.
+  function assinatura(o) {
+    const s = JSON.stringify([o.numero, o.data, o.validadeDias, o.cliente, o.itens, o.materiais, o.desconto, o.pagamento, o.prazo, o.observacoes,
+      cfg.empresa, cfg.responsavel, cfg.documento, cfg.telefone, cfg.instagram, cfg.regiao]);
+    let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+    return (h >>> 0).toString(36);
+  }
+  const precisaPdf = (o) => !!o.numero && (!o.pdfUrl || o.pdfHash !== assinatura(o));
+  const pendente = (o) => !o.sync || precisaPdf(o);
   let sincronizando = false;
   async function sincronizar(o, pdfBlob) {
     if (!temPlanilha() || !navigator.onLine) { syncInfo(); return false; }
     try {
+      const versao = o.atualizadoEm;
       const corpo = { acao: "salvar", orcamento: payload(o) };
-      if (pdfBlob) { corpo.pdfBase64 = await blobB64(pdfBlob); corpo.pdfNome = nomeArquivo(o); }
+      if (!pdfBlob && precisaPdf(o)) pdfBlob = gerarPDF(o).output("blob");
+      const hash = pdfBlob ? assinatura(o) : null;
+      if (pdfBlob) { corpo.pdfBase64 = await blobB64(pdfBlob); corpo.pdfNome = nomeArquivo(o); corpo.orcamento.pdfHash = hash; }
       const j = await post(corpo);
+      const aplicar = (x) => {
+        if (x.atualizadoEm === versao) x.sync = true;           // não marca como enviado se mudou durante o envio
+        if (hash && j.pdfUrl && !j.pdfErro) { x.pdfUrl = j.pdfUrl; x.pdfHash = hash; }
+      };
       const i = orcs.findIndex((x) => x.id === o.id);
-      if (i >= 0) { orcs[i].sync = true; if (j.pdfUrl) orcs[i].pdfUrl = j.pdfUrl; store.set(K.orc, orcs); }
-      if (atual && atual.id === o.id) { atual.sync = true; if (j.pdfUrl) atual.pdfUrl = j.pdfUrl; store.set(K.atual, atual); }
+      if (i >= 0) { aplicar(orcs[i]); store.set(K.orc, orcs); }
+      if (atual && atual.id === o.id) { aplicar(atual); store.set(K.atual, atual); }
       if (j.maiorNumero && j.maiorNumero >= cfg.proximo) { cfg.proximo = j.maiorNumero + 1; store.set(K.cfg, cfg); }
-      syncInfo(); return true;
+      syncInfo(); return !j.pdfErro;
     } catch (e) { syncInfo(); return false; }
   }
   async function sincronizarPendentes() {
     if (sincronizando || !temPlanilha() || !navigator.onLine) return;
     sincronizando = true; let ok = 0;
-    for (const o of orcs.filter((x) => !x.sync)) { if (await sincronizar(o)) ok++; }
-    sincronizando = false; if (ok) toast(`${ok} orçamento(s) enviados para a planilha.`); renderLista();
+    try { for (const o of orcs.filter(pendente)) { if (await sincronizar(o)) ok++; } }
+    finally { sincronizando = false; }
+    if (ok) toast(`${ok} orçamento(s) enviados para a planilha.`); renderLista();
   }
   function syncInfo() {
-    const pend = orcs.filter((o) => !o.sync).length;
+    const pend = orcs.filter(pendente).length;
     const dot = $("#syncDot"), txt = $("#syncTxt");
     if (!temPlanilha()) { dot.className = "dot"; txt.textContent = "Sem planilha"; }
     else if (!navigator.onLine) { dot.className = "dot wait"; txt.textContent = "Sem internet"; }
@@ -455,7 +473,7 @@
       <div class="q" data-id="${o.id}">
         <div class="l"><div class="nm">${esc(o.cliente.nome || "Sem nome")}</div>
           <div class="meta">Nº ${pad(o.numero)} · ${dataBR(o.data)}${o.cliente.cidade ? " · " + esc(o.cliente.cidade) : ""}</div>
-          <span class="st ${o.status}">${STATUS[o.status]}</span>${o.sync || !temPlanilha() ? "" : ' <span class="meta">· aguardando envio</span>'}</div>
+          <span class="st ${o.status}">${STATUS[o.status]}</span>${!pendente(o) || !temPlanilha() ? "" : ' <span class="meta">· aguardando envio</span>'}</div>
         <div class="v">${brl(totais(o).total)}</div>
       </div>`).join("") : `<div class="empty">Nenhum orçamento ${filtro === "todos" && !q ? "ainda. Crie o primeiro na aba Orçamento." : "encontrado."}</div>`;
     syncInfo();
@@ -571,11 +589,12 @@
     $$("nav button").forEach((b) => (b.onclick = () => { lerForm(); irPara(b.dataset.tab); }));
     $("#sheetBg").addEventListener("click", (e) => { if (e.target.id === "sheetBg") fecharSheet(); });
     window.addEventListener("online", () => { syncInfo(); sincronizarPendentes(); });
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") setTimeout(sincronizarPendentes, 600); });
     window.addEventListener("offline", syncInfo);
     setTimeout(sincronizarPendentes, 1500);
     if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});
   }
   // exposto para testes
-  window.MP = { gerarPDF: (o) => gerarPDF(o), totais, num, estado: () => ({ cfg, orcs, atual }) };
+  window.MP = { gerarPDF: (o) => gerarPDF(o), totais, num, estado: () => ({ cfg, orcs, atual }), sincronizarPendentes: () => sincronizarPendentes() };
   document.addEventListener("DOMContentLoaded", iniciar);
 })();
